@@ -1,0 +1,98 @@
+export default {
+	async fetch(request, env) {
+		const url = new URL(request.url);
+		const method = request.method;
+
+		if (method === 'POST') {
+			return await handlePost(request, env);
+		} else if (method === 'GET') {
+			return await handleGet(url, env);
+		} else {
+			return new Response('Method Not Allowed', { status: 405 });
+		}
+	},
+};
+
+async function handlePost(request, env) {
+	try {
+		const { run_id, value, secret } = await request.json();
+
+		if (!run_id || !value || !secret) {
+			return new Response(JSON.stringify({ error: 'Missing required fields' }), { status: 400 });
+		}
+
+		if (secret !== env.SECRET_KEY) {
+			return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 403 });
+		}
+
+		const id = env.RUN_STORE.idFromName(run_id);
+		const stub = env.RUN_STORE.get(id);
+
+		await stub.fetch('https://internal/set', {
+			method: 'POST',
+			body: JSON.stringify({ value }),
+		});
+
+		return new Response(JSON.stringify({ success: true }), { status: 200 });
+	} catch (err) {
+		return new Response(JSON.stringify({ error: err.message }), { status: 500 });
+	}
+}
+
+async function handleGet(url, env) {
+	const run_id = url.searchParams.get('run_id');
+	if (!run_id) {
+		return new Response(JSON.stringify({ error: 'Missing run_id' }), { status: 400 });
+	}
+
+	const id = env.RUN_STORE.idFromName(run_id);
+	const stub = env.RUN_STORE.get(id);
+
+	const resp = await stub.fetch('https://internal/get');
+	const data = await resp.json();
+
+	if (data.error) {
+		return new Response(JSON.stringify(data), { status: 404 });
+	}
+
+	return new Response(JSON.stringify(data), { status: 200 });
+}
+
+// Durable Object class
+export class RunStore {
+	constructor(state, env) {
+		this.state = state;
+		this.env = env;
+	}
+
+	async fetch(request) {
+		const url = new URL(request.url);
+		const method = request.method;
+
+		if (method === 'POST' && url.pathname === '/set') {
+			const { value } = await request.json();
+			const createdAt = Date.now();
+			await this.state.storage.put('data', { value, createdAt });
+			return new Response(JSON.stringify({ success: true }));
+		}
+
+		if (method === 'GET' && url.pathname === '/get') {
+			const record = await this.state.storage.get('data');
+
+			if (!record) {
+				return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
+			}
+
+			// Check expiration (12 hours)
+			const twelveHours = 12 * 60 * 60 * 1000;
+			if (Date.now() - record.createdAt > twelveHours) {
+				await this.state.storage.delete('data');
+				return new Response(JSON.stringify({ error: 'Expired' }), { status: 404 });
+			}
+
+			return new Response(JSON.stringify({ value: record.value }));
+		}
+
+		return new Response('Not found', { status: 404 });
+	}
+}
